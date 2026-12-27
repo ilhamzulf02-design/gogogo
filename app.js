@@ -879,30 +879,9 @@ function openProductDetail(productId) {
 }
 
 /* === 8.3 SCAN — IMPROVED CAMERA === */
-let html5QrCode = null;
-let html5QrCodeRunning = false;
-let aiStream = null;
 let scanMode = 'barcode';
 let scanBusy = false;
 let lastScanned = { code: '', ts: 0 };
-
-const BARCODE_FORMATS = [
-  Html5QrcodeSupportedFormats.QR_CODE,
-  Html5QrcodeSupportedFormats.AZTEC,
-  Html5QrcodeSupportedFormats.CODABAR,
-  Html5QrcodeSupportedFormats.CODE_39,
-  Html5QrcodeSupportedFormats.CODE_93,
-  Html5QrcodeSupportedFormats.CODE_128,
-  Html5QrcodeSupportedFormats.DATA_MATRIX,
-  Html5QrcodeSupportedFormats.EAN_8,
-  Html5QrcodeSupportedFormats.EAN_13,
-  Html5QrcodeSupportedFormats.ITF,
-  Html5QrcodeSupportedFormats.MAXICODE,
-  Html5QrcodeSupportedFormats.PDF_417,
-  Html5QrcodeSupportedFormats.UPC_A,
-  Html5QrcodeSupportedFormats.UPC_E,
-  Html5QrcodeSupportedFormats.UPC_EAN_EXTENSION
-];
 
 function pageScan() {
   if (!can('scan.use')) {
@@ -925,7 +904,6 @@ function pageScan() {
             ${icon('camera')}
             <div>Kamera belum aktif</div>
           </div>
-          <div id="reader" class="hidden"></div>
           <video id="camVideo" playsinline muted class="hidden"></video>
           <div class="cam-overlay hidden" id="camOverlay"><div class="reticle"></div></div>
         </div>
@@ -936,6 +914,8 @@ function pageScan() {
           <button class="btn primary" id="startCamBtn">${icon('camera')} Aktifkan Kamera</button>
           <button class="btn" id="stopCamBtn" style="display:none">Matikan Kamera</button>
           <button class="btn" id="captureBtn" style="display:none">Ambil Gambar &amp; Analisis</button>
+          <button class="btn" id="torchBtn" style="display:none">Senter</button>
+          <input type="range" id="zoomRange" aria-label="Zoom kamera" style="display:none">
           <label class="btn" style="cursor:pointer">
             Unggah Gambar
             <input type="file" id="uploadImg" accept="image/*" style="display:none">
@@ -970,9 +950,7 @@ function pageScan() {
     if (newMode === scanMode) return;
     scanMode = newMode;
     $$('#modeSeg button').forEach(x => x.classList.toggle('active', x.dataset.mode === scanMode));
-    stopAllCameras().then(() => {
-      updateCameraButtons();
-    });
+    updateCameraButtons();
   });
 
   $('#startCamBtn').onclick = startCamera;
@@ -990,143 +968,121 @@ function pageScan() {
     const f = e.target.files[0];
     if (!f) return;
     try {
-      const data = await makeThumb(f, 400);
-      await analyzeImage(data);
+      if (scanMode === 'barcode') {
+        const code = await decode(await createImageBitmap(f));
+        if (code) await handleBarcode(code); else toast('Barcode tidak terbaca di gambar ini.', 'err');
+      } else await analyzeImage(await makeThumb(f, 400));
     } catch (err) { toast(err.message, 'err'); }
     e.target.value = '';
   };
+  if (stream) attachCamera(); // halaman dirender ulang, sambungkan kembali
+}
+
+let stream = null, loopId = 0, detectors = null;
+const show = (sel, yes) => { const el = $(sel); if (el) el.style.display = yes ? '' : 'none'; };
+const sameCode = (a, b) => { const n = x => /^\d{12,14}$/.test(x) ? x.replace(/^0+/, '') : x; return !!a && n(a) === n(b); };
+
+// Detektor bawaan browser (cepat) + ZXing-C++ WASM (format lengkap).
+async function getDetectors() {
+  if (detectors) return detectors;
+  const list = [], probe = document.createElement('canvas');
+  probe.width = probe.height = 8; probe.getContext('2d');
+  for (const D of [window.BarcodeDetector, window.BarcodeDetectionAPI?.BarcodeDetector]) {
+    if (!D) continue;
+    try { const d = new D({ formats: await D.getSupportedFormats() }); await d.detect(probe); list.push(d); }
+    catch (e) { console.warn(e); }
+  }
+  if (!list.length) throw new Error('Pemindai gagal dimuat. Periksa koneksi internet.');
+  return (detectors = list);
+}
+
+async function decode(source) {
+  for (const d of await getDetectors()) {
+    try { const [hit] = await d.detect(source); if (hit?.rawValue) return hit.rawValue; } catch (e) {}
+  }
+  return null;
+}
+
+async function scanLoop(id) {
+  const c = document.createElement('canvas');
+  for (let tick = 0; id === loopId; tick++) {
+    const v = $('#camVideo');
+    if (scanMode === 'barcode' && v?.videoWidth && !$('.modal-backdrop.open')) {
+      let src = v;
+      if (tick % 2) { // fokus ke tengah frame untuk barcode kecil
+        const w = v.videoWidth, h = v.videoHeight;
+        c.width = w * .6; c.height = h * .6;
+        c.getContext('2d').drawImage(v, w * .2, h * .2, c.width, c.height, 0, 0, c.width, c.height);
+        src = c;
+      }
+      const code = await decode(src);
+      if (code && id === loopId) {
+        const now = Date.now();
+        const repeat = code === lastScanned.code && now - lastScanned.ts < 2500;
+        lastScanned = { code, ts: now }; // barcode yang masih terlihat tidak diproses ulang
+        if (!repeat) handleBarcode(code);
+      }
+    }
+    await new Promise(r => setTimeout(r, 80));
+  }
 }
 
 function updateCameraButtons() {
-  const startBtn = $('#startCamBtn');
-  const stopBtn = $('#stopCamBtn');
-  const captureBtn = $('#captureBtn');
-  const overlay = $('#camOverlay');
-  const status = $('#scanStatus');
-  const placeholder = $('#camPlaceholder');
-  const reader = $('#reader');
-  const video = $('#camVideo');
+  const on = !!stream, bar = scanMode === 'barcode';
+  show('#startCamBtn', !on); show('#stopCamBtn', on); show('#captureBtn', on && !bar);
+  $('#camOverlay')?.classList.toggle('hidden', !on);
+  $('#camPlaceholder')?.classList.toggle('hidden', on);
+  $('#camVideo')?.classList.toggle('hidden', !on);
+  $('#scanStatus')?.classList.toggle('hidden', !(on && bar));
+}
 
-  const active = html5QrCodeRunning || aiStream;
-  if (startBtn) startBtn.style.display = active ? 'none' : '';
-  if (stopBtn) stopBtn.style.display = active ? '' : 'none';
-  if (captureBtn) captureBtn.style.display = (active && scanMode === 'camera') ? '' : 'none';
-  if (overlay) overlay.classList.toggle('hidden', !active);
-  if (status) status.classList.toggle('hidden', !(active && scanMode === 'barcode'));
-  if (placeholder) placeholder.classList.toggle('hidden', active);
-
-  if (reader) {
-    if (active && scanMode === 'barcode') reader.classList.remove('hidden');
-    else reader.classList.add('hidden');
+async function attachCamera() {
+  const v = $('#camVideo'), track = stream.getVideoTracks()[0], id = ++loopId;
+  v.srcObject = stream;
+  await v.play().catch(() => {});
+  const cap = track.getCapabilities?.() || {};
+  const set = c => track.applyConstraints({ advanced: [c] }).catch(() => {});
+  if (cap.focusMode?.includes('continuous')) set({ focusMode: 'continuous' });
+  let torch = false;
+  show('#torchBtn', cap.torch);
+  $('#torchBtn').onclick = () => set({ torch: (torch = !torch) });
+  const z = $('#zoomRange');
+  show('#zoomRange', cap.zoom);
+  if (cap.zoom) {
+    z.min = cap.zoom.min; z.max = Math.min(cap.zoom.max, 5); z.step = .1;
+    z.value = track.getSettings().zoom || 1;
+    z.oninput = () => set({ zoom: +z.value });
   }
-  if (video) {
-    if (active && scanMode === 'camera') video.classList.remove('hidden');
-    else video.classList.add('hidden');
-  }
+  updateCameraButtons();
+  getDetectors().then(() => scanLoop(id)).catch(e => toast(e.message, 'err'));
 }
 
 async function startCamera() {
   try {
-    if (scanMode === 'barcode') {
-      await startBarcodeScanner();
-    } else {
-      await startAICamera();
-    }
-    updateCameraButtons();
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('Kamera hanya bisa dipakai lewat HTTPS atau localhost.');
+    const s = await navigator.mediaDevices.getUserMedia({ audio: false,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+    if (!$('#camVideo') || stream) return s.getTracks().forEach(t => t.stop()); // sudah pindah halaman
+    stream = s;
+    await attachCamera();
   } catch (err) {
-    toast(err.message || 'Tidak dapat mengakses kamera.', 'err');
+    toast({ NotAllowedError: 'Izin kamera ditolak. Aktifkan di pengaturan browser.',
+      NotFoundError: 'Kamera tidak ditemukan.',
+      NotReadableError: 'Kamera sedang dipakai aplikasi lain.' }[err.name] || err.message, 'err');
   }
-}
-
-async function startBarcodeScanner() {
-  if (html5QrCodeRunning) return;
-
-  // Fallback: native BarcodeDetector via html5-qrcode already uses it internally when possible
-  // But we always use html5-qrcode for consistency and broader format support
-  if (typeof Html5Qrcode === 'undefined') {
-    // If html5-qrcode fails to load, try native BarcodeDetector with plain video
-    throw new Error('Library pemindai tidak tersedia. Periksa koneksi internet Anda.');
-  }
-
-  const readerEl = $('#reader');
-  if (!readerEl) throw new Error('Elemen kamera tidak ditemukan.');
-
-  html5QrCode = new Html5Qrcode('reader', {
-    formatsToSupport: BARCODE_FORMATS,
-    verbose: false,
-  });
-
-  await html5QrCode.start(
-    { facingMode: 'environment' },
-    {
-      fps: 12,
-      qrbox: (vw, vh) => {
-        const min = Math.min(vw, vh);
-        return {
-          width: Math.round(min * 0.82),
-          height: Math.round(min * 0.5)
-        };
-      },
-      aspectRatio: 4 / 3,
-      disableFlip: false,
-      experimentalFeatures: { useBarCodeDetectorIfSupported: true }
-    },
-    (decodedText) => {
-      const now = Date.now();
-      if (decodedText === lastScanned.code && now - lastScanned.ts < 2000) return;
-      lastScanned = { code: decodedText, ts: now };
-      handleBarcode(decodedText);
-    },
-    () => { /* ignore scan errors — video frames continuously */ }
-  );
-
-  html5QrCodeRunning = true;
-  toast('Kamera aktif — arahkan ke barcode', 'ok');
-}
-
-async function stopBarcodeScanner() {
-  if (!html5QrCodeRunning || !html5QrCode) return;
-  try {
-    await html5QrCode.stop();
-    await html5QrCode.clear();
-  } catch (e) { /* ignore */ }
-  html5QrCode = null;
-  html5QrCodeRunning = false;
-}
-
-async function startAICamera() {
-  if (aiStream) return;
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    throw new Error('Perangkat atau browser ini tidak mendukung akses kamera.');
-  }
-  aiStream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
-    audio: false
-  });
-  const video = $('#camVideo');
-  if (!video) throw new Error('Elemen video tidak ditemukan.');
-  video.srcObject = aiStream;
-  await video.play();
-  toast('Kamera AI aktif — ambil gambar produk', 'ok');
-}
-
-async function stopAICamera() {
-  if (aiStream) {
-    aiStream.getTracks().forEach(t => t.stop());
-    aiStream = null;
-  }
-  const video = $('#camVideo');
-  if (video) video.srcObject = null;
 }
 
 async function stopAllCameras() {
-  await stopBarcodeScanner();
-  await stopAICamera();
+  loopId++;
+  stream?.getTracks().forEach(t => t.stop());
+  stream = null;
+  const v = $('#camVideo'); if (v) v.srcObject = null;
+  show('#torchBtn', false); show('#zoomRange', false);
 }
 
 async function captureAndAnalyze() {
   const video = $('#camVideo');
-  if (!aiStream || !video || !video.videoWidth) {
+  if (!stream || !video || !video.videoWidth) {
     toast('Kamera belum siap.', 'err');
     return;
   }
@@ -1186,8 +1142,9 @@ async function handleBarcode(code) {
   if (navigator.vibrate) { try { navigator.vibrate(80); } catch (e) {} }
 
   const box = $('#scanResult');
+  if (!box) return;
   // Search in user's products first
-  const owned = state.products.find(p => p.barcode === code && !p.archived);
+  const owned = state.products.find(p => !p.archived && sameCode(p.barcode, code));
   if (owned) {
     box.innerHTML = `
       <div class="result-item">
@@ -1884,7 +1841,7 @@ function pageNotifications() {
       const bgMap = {
         warn: 'background:#fffbeb;color:#d97706',
         danger: 'background:#fef2f2;color:#dc2626',
-        info: 'background:#eef2ff;color:#4f46e5',
+        info: 'background:#ecf5f3;color:#0f766e',
       };
       return `<div class="notif-item ${n.read ? '' : 'unread'}" data-id="${n.id}">
         <div class="ic" style="${bgMap[typeCls] || bgMap.info}">${icon(iconName)}</div>
