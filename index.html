@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#4f46e5">
+<meta name="theme-color" content="#0f766e">
 <title>SmartStock — Intelligent Inventory Management</title>
 <link rel="stylesheet" href="style.css">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%234f46e5'/%3E%3Ctext x='50' y='68' font-size='60' font-weight='800' text-anchor='middle' fill='white' font-family='system-ui'%3ES%3C/text%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%230f766e'/%3E%3Ctext x='50' y='68' font-size='60' font-weight='800' text-anchor='middle' fill='white' font-family='system-ui'%3ES%3C/text%3E%3C/svg%3E">
 </head>
 <body>
 
@@ -59,8 +59,8 @@
 <div class="modal-backdrop" id="modalBackdrop"></div>
 <div id="toasts"></div>
 
-<!-- html5-qrcode: robust barcode scanner supporting all common formats -->
-<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<!-- ZXing-C++ (WASM): semua format barcode 1D & 2D -->
+<script src="https://cdn.jsdelivr.net/npm/barcode-detector@3.0.1/dist/iife/ponyfill.min.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
